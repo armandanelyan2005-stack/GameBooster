@@ -85,6 +85,15 @@ def run(*args):
                           creationflags=NO_WINDOW).stdout
 
 
+LOG = Path.home() / "game_booster.log"
+PKEYS = ("kill", "priority", "power", "desktop", "mini", "force", "reopen")
+
+
+def log(text):
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+
+
 LANGS = {"Հայերեն": 0, "English": 1, "Русский": 2}
 T = {
  "games": ("Խաղեր", "Games", "Игры"),
@@ -99,6 +108,8 @@ T = {
  "desktop": ("Խաղի ժամանակ անջատել Desktop-ը", "Turn off the desktop while playing", "Отключать рабочий стол в игре"),
  "mini": ("Թաքցնել այս պատուհանը", "Minimize this window", "Сворачивать это окно"),
  "short": ("Դնել դյուրանցում Desktop-ում", "Create desktop shortcut", "Создать ярлык на рабочем столе"),
+ "reopen": ("Խաղից հետո վերաբացել ծրագրերը", "Reopen programs after the game", "Открыть программы после игры"),
+ "report": ("Փակվեց {0}/{1}, ազատվեց {2} MB RAM", "Closed {0}/{1}, freed {2} MB RAM", "Закрыто {0}/{1}, освобождено {2} МБ RAM"),
  "ready": ("Պատրաստ է", "Ready", "Готово"),
  "playing": ("Խաղը բացվում է...", "Starting the game...", "Игра запускается..."),
  "done": ("Արված է", "Done", "Сделано"),
@@ -109,6 +120,7 @@ class App:
     def __init__(self, root):
         self.root, self.cfg = root, load_config()
         self.old_plan, self.busy, self.no_desktop, self.checks = None, False, False, {}
+        self.current, self.switches, self.closed, self.report = None, {}, [], ""
         root.title("Game Booster")
         root.geometry("700x640")
         icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "logo.ico")
@@ -122,7 +134,7 @@ class App:
         return T[key][LANGS.get(self.cfg.get("lang"), 0)]
 
     def opt(self, key):
-        return self.cfg.get(key, key in ("priority", "power"))
+        return self.cfg.get(key, key in ("priority", "power", "reopen"))
 
     def button(self, parent, key, command, **kw):
         ctk.CTkButton(parent, text=self.t(key), command=command, **kw).pack(fill="x", padx=12, pady=4)
@@ -152,15 +164,29 @@ class App:
 
         ctk.CTkSegmentedButton(opts, values=list(LANGS), command=self.set_lang,
                                variable=tk.StringVar(value=self.cfg.get("lang", "Հայերեն"))).pack(pady=10)
-        for key in ("priority", "power", "desktop", "mini", "force"):
-            var = tk.BooleanVar(value=self.opt(key))
+        for key in ("priority", "power", "desktop", "mini", "force", "reopen"):
+            var = self.switches[key] = tk.BooleanVar(value=self.opt(key))
             ctk.CTkSwitch(opts, text=self.t(key), variable=var,
                           command=lambda k=key, v=var: self.set_opt(k, v.get())).pack(anchor="w", padx=16, pady=8)
         self.button(opts, "short", self.shortcut)
         self.refresh_games()
         self.refresh_procs()
 
+    def select(self):
+        self.current = self.games[self.selected.get()]["launch"]
+        profile = self.cfg.setdefault("profiles", {}).get(self.current)
+        if profile:
+            self.cfg.update(profile)
+            for name, var in self.checks.items():
+                var.set(name in self.cfg["kill"])
+            for key, var in self.switches.items():
+                var.set(self.opt(key))
+        self.save()
+
     def save(self):
+        if self.current:
+            self.cfg.setdefault("profiles", {})[self.current] = {
+                k: self.cfg[k] for k in PKEYS if k in self.cfg}
         CONFIG.write_text(json.dumps(self.cfg), encoding="utf-8")
 
     def set_opt(self, key, value):
@@ -182,7 +208,9 @@ class App:
             w.destroy()
         for n, g in enumerate(self.games):
             ctk.CTkRadioButton(self.games_box, text=g["name"], variable=self.selected,
-                               value=n).pack(anchor="w", pady=5)
+                               value=n, command=self.select).pack(anchor="w", pady=5)
+            if g["launch"] == self.current:
+                self.selected.set(n)
 
     def remember(self):
         chosen = {name for name, var in self.checks.items() if var.get()}
@@ -232,13 +260,30 @@ class App:
         game = self.games[index]
         own = {p.name().lower() for p in game_processes(game["dir"])}
         running = user_processes()
-        for name in self.cfg["kill"]:
-            if name in running and name not in own:
-                run("taskkill", "/IM", name, *(["/F"] if self.opt("force") else []))
+        targets = [n for n in self.cfg["kill"] if n in running and n not in own]
+        paths = {}
+        for p in psutil.process_iter(["name", "exe"]):
+            name = (p.info["name"] or "").lower()
+            if name in targets and p.info["exe"]:
+                paths.setdefault(name, p.info["exe"])
+        before = psutil.virtual_memory().available
+        for name in targets:
+            run("taskkill", "/IM", name, *(["/F"] if self.opt("force") else []))
+        if targets:
+            time.sleep(3)
+        alive = user_processes()
+        self.closed = [paths[n] for n in targets if n not in alive and n in paths]
+        freed = max(0, psutil.virtual_memory().available - before) // 1024 ** 2
+        count = sum(n not in alive for n in targets)
+        self.report = self.t("report").format(count, len(targets), freed)
+        log(f"{game['name']}: {self.report}; not closed: {[n for n in targets if n in alive]}")
         if self.opt("power"):
             match = re.search(r"[0-9a-f-]{36}", run("powercfg", "/getactivescheme"))
             self.old_plan = match.group() if match else None
             run("powercfg", "/setactive", "SCHEME_MIN")
+            if "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" not in run("powercfg", "/getactivescheme"):
+                self.report += " | High performance: ✗"
+                log("High performance plan not applied")
         try:
             if "://" in game["launch"]:
                 os.startfile(game["launch"])
@@ -248,7 +293,7 @@ class App:
             self.restore()
             messagebox.showerror("Game Booster", str(e))
             return
-        self.status.set(self.t("playing"))
+        self.status.set(self.report)
         if self.opt("mini"):
             self.root.iconify()
         threading.Thread(target=self.watch, args=(game, self.opt("priority"), self.opt("desktop")),
@@ -284,9 +329,16 @@ class App:
         if self.old_plan:
             run("powercfg", "/setactive", self.old_plan)
             self.old_plan = None
+        if self.opt("reopen"):
+            for path in self.closed:
+                try:
+                    subprocess.Popen([path], cwd=os.path.dirname(path))
+                except OSError as e:
+                    log(f"reopen failed: {path}: {e}")
+        self.closed = []
         self.busy = False
         self.root.deiconify()
-        self.status.set(self.t("ready"))
+        self.status.set(self.t("ready") + ". " + self.report)
 
     def close(self):
         self.remember()
