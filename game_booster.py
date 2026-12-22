@@ -21,6 +21,10 @@ RECOMMENDED = {"chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.ex
                "zoom.exe", "telegram.exe", "viber.exe", "whatsapp.exe", "winword.exe", "excel.exe",
                "powerpnt.exe", "outlook.exe", "phoneexperiencehost.exe", "adobearm.exe",
                "ccxprocess.exe", "creative cloud.exe", "wallpaper32.exe", "wallpaper64.exe"}
+# Windows background parts that are safe to close (Windows restarts them itself)
+EXTRA = {"searchapp.exe", "searchhost.exe", "widgets.exe", "widgetservice.exe"}
+# Services paused during the game: indexing, preloading, telemetry, printing, maps
+SERVICES = ("SysMain", "WSearch", "DiagTrack", "Spooler", "MapsBroker")
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
 
@@ -68,7 +72,7 @@ def user_processes():
         i = p.info
         name = (i["name"] or "").lower()
         if (i["username"] != me or name in PROTECTED or name.startswith(KEEP) or not i["exe"]
-                or i["exe"].lower().startswith(windir) or not i["memory_info"]):
+                or (i["exe"].lower().startswith(windir) and name not in EXTRA) or not i["memory_info"]):
             continue
         result[name] = result.get(name, 0) + i["memory_info"].rss / 1024 ** 2
     return result
@@ -80,18 +84,125 @@ def game_processes(folder):
             if p.info["exe"] and os.path.normcase(p.info["exe"]).startswith(prefix)]
 
 
+def rss(p):
+    try:
+        return p.memory_info().rss
+    except psutil.Error:
+        return 0
+
+
 def run(*args):
     return subprocess.run(args, capture_output=True, text=True, errors="ignore",
                           creationflags=NO_WINDOW).stdout
 
 
 LOG = Path.home() / "game_booster.log"
-PKEYS = ("kill", "priority", "power", "desktop", "mini", "force", "reopen")
+PKEYS = ("kill", "priority", "power", "desktop", "mini", "force", "reopen", "services",
+         "overlay", "fps", "frame", "cpu", "gpu", "ram")
 
 
 def log(text):
     with LOG.open("a", encoding="utf-8") as f:
         f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+
+
+OVERLAY_KEYS = ("fps", "frame", "cpu", "gpu", "ram")
+
+
+class GpuLoad:
+    """GPU 3D load from Windows performance counters"""
+    def __init__(self):
+        try:
+            import ctypes as c
+            from ctypes import wintypes as w
+
+            class Value(c.Structure):
+                _fields_ = [("status", w.DWORD), ("number", c.c_double)]
+
+            class Item(c.Structure):
+                _fields_ = [("name", w.LPWSTR), ("value", Value)]
+
+            self.c, self.w, self.Item, self.pdh = c, w, Item, c.windll.pdh
+            self.query, self.counter = w.HANDLE(), w.HANDLE()
+            self.pdh.PdhOpenQueryW(None, None, c.byref(self.query))
+            self.pdh.PdhAddEnglishCounterW(self.query, "\\GPU Engine(*engtype_3D)\\Utilization Percentage",
+                                           None, c.byref(self.counter))
+            self.pdh.PdhCollectQueryData(self.query)
+        except Exception as e:
+            log(f"GPU counter unavailable: {e}")
+            self.pdh = None
+
+    def read(self):
+        if not self.pdh:
+            return None
+        c, size, count = self.c, self.w.DWORD(0), self.w.DWORD(0)
+        self.pdh.PdhCollectQueryData(self.query)
+        args = (self.counter, 0x200, c.byref(size), c.byref(count))
+        self.pdh.PdhGetFormattedCounterArrayW(*args, None)
+        if not size.value:
+            return None
+        buf = c.create_string_buffer(size.value)
+        if self.pdh.PdhGetFormattedCounterArrayW(*args, buf):
+            return None
+        items = c.cast(buf, c.POINTER(self.Item))
+        return min(100, sum(items[i].value.number for i in range(count.value)))
+
+
+class Overlay:
+    def __init__(self, root, pid, show):
+        self.show, self.frames, self.proc = show, [], None
+        self.gpu = GpuLoad() if "gpu" in show else None
+        exe = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "PresentMon.exe")
+        if {"fps", "frame"} & set(show) and os.path.exists(exe):
+            self.proc = subprocess.Popen(
+                [exe, "--process_id", str(pid), "--output_stdout", "--v1_metrics",
+                 "--session_name", "GameBooster", "--stop_existing_session", "--terminate_on_proc_exit"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, errors="ignore", creationflags=NO_WINDOW)
+            threading.Thread(target=self.read_frames, daemon=True).start()
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.8)
+        self.win.geometry("+10+10")
+        self.label = tk.Label(self.win, bg="black", fg="#22d3ee", font=("Consolas", 12, "bold"),
+                              justify="left", padx=8, pady=4)
+        self.label.pack()
+        psutil.cpu_percent(None)
+        self.update()
+
+    def read_frames(self):
+        column = None
+        for line in self.proc.stdout:
+            row = line.strip().split(",")
+            if column is None:
+                if "msBetweenPresents" in row or "MsBetweenPresents" in row:
+                    column = next(i for i, n in enumerate(row) if n.lower() == "msbetweenpresents")
+                continue
+            try:
+                self.frames.append(float(row[column]))
+            except (ValueError, IndexError):
+                pass
+
+    def update(self):
+        frames, self.frames = self.frames, []
+        ms = sum(frames) / len(frames) if frames else 0
+        gpu = self.gpu.read() if self.gpu else None
+        values = {
+            "fps": f"FPS  {1000 / ms:.0f}" if ms else "FPS  --",
+            "frame": f"Frame {ms:.1f} ms" if ms else "Frame --",
+            "cpu": f"CPU  {psutil.cpu_percent(None):.0f}%" if "cpu" in self.show else "",
+            "gpu": f"GPU  {gpu:.0f}%" if gpu is not None else "GPU  --",
+            "ram": f"RAM  {psutil.virtual_memory().used / 1024 ** 3:.1f} GB" if "ram" in self.show else "",
+        }
+        self.label.config(text="\n".join(values[k] for k in self.show))
+        self.job = self.win.after(1000, self.update)
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+        self.win.after_cancel(self.job)
+        self.win.destroy()
 
 
 LANGS = {"Հայերեն": 0, "English": 1, "Русский": 2}
@@ -100,6 +211,10 @@ T = {
  "procs": ("Ծրագրեր", "Programs", "Программы"),
  "settings": ("Կարգավորումներ", "Settings", "Настройки"),
  "add": ("+ Ավելացնել խաղ կամ մոդ (.exe)", "+ Add game or mod loader (.exe)", "+ Добавить игру или мод (.exe)"),
+ "remove": ("Հանել ընտրված խաղը ցուցակից", "Remove selected game from list", "Убрать выбранную игру из списка"),
+ "unhide": ("Վերադարձնել հանվածները", "Restore removed games", "Вернуть убранные игры"),
+ "all": ("Նշել բոլորը", "Select all", "Отметить все"),
+ "none": ("Հանել բոլոր նշումները", "Clear all", "Снять все отметки"),
  "refresh": ("Թարմացնել", "Refresh", "Обновить"),
  "rec": ("Նշել խորհուրդ տրվողները", "Select recommended", "Отметить рекомендуемые"),
  "force": ("Ստիպողաբար փակել (չպահված տվյալները կկորեն)", "Force close (unsaved data is lost)", "Закрывать принудительно (данные пропадут)"),
@@ -108,6 +223,13 @@ T = {
  "desktop": ("Խաղի ժամանակ անջատել Desktop-ը", "Turn off the desktop while playing", "Отключать рабочий стол в игре"),
  "mini": ("Թաքցնել այս պատուհանը", "Minimize this window", "Сворачивать это окно"),
  "short": ("Դնել դյուրանցում Desktop-ում", "Create desktop shortcut", "Создать ярлык на рабочем столе"),
+ "services": ("Կանգնեցնել ֆոնային ծառայությունները (ադմին)", "Pause background services (admin)", "Останавливать фоновые службы (админ)"),
+ "overlay": ("Ցուցիչ խաղի վրա", "In-game overlay", "Оверлей в игре"),
+ "fps": ("Ցուցիչ՝ FPS (ադմին)", "Overlay: FPS (admin)", "Оверлей: FPS (админ)"),
+ "frame": ("Ցուցիչ՝ frame time (ադմին)", "Overlay: frame time (admin)", "Оверлей: время кадра (админ)"),
+ "cpu": ("Ցուցիչ՝ CPU", "Overlay: CPU", "Оверлей: CPU"),
+ "gpu": ("Ցուցիչ՝ GPU", "Overlay: GPU", "Оверлей: GPU"),
+ "ram": ("Ցուցիչ՝ RAM", "Overlay: RAM", "Оверлей: RAM"),
  "reopen": ("Խաղից հետո վերաբացել ծրագրերը", "Reopen programs after the game", "Открыть программы после игры"),
  "report": ("Փակվեց {0}/{1}, ազատվեց {2} MB RAM", "Closed {0}/{1}, freed {2} MB RAM", "Закрыто {0}/{1}, освобождено {2} МБ RAM"),
  "ready": ("Պատրաստ է", "Ready", "Готово"),
@@ -121,6 +243,7 @@ class App:
         self.root, self.cfg = root, load_config()
         self.old_plan, self.busy, self.no_desktop, self.checks = None, False, False, {}
         self.current, self.switches, self.closed, self.report = None, {}, [], ""
+        self.stopped, self.overlay = [], None
         root.title("Game Booster")
         root.geometry("700x640")
         icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "logo.ico")
@@ -134,7 +257,7 @@ class App:
         return T[key][LANGS.get(self.cfg.get("lang"), 0)]
 
     def opt(self, key):
-        return self.cfg.get(key, key in ("priority", "power", "reopen"))
+        return self.cfg.get(key, key in ("priority", "power", "reopen") + OVERLAY_KEYS)
 
     def button(self, parent, key, command, **kw):
         ctk.CTkButton(parent, text=self.t(key), command=command, **kw).pack(fill="x", padx=12, pady=4)
@@ -155,18 +278,24 @@ class App:
         games, procs, opts = (tabs.add(self.t(k)) for k in ("games", "procs", "settings"))
 
         self.button(games, "add", self.add_game)
+        self.button(games, "remove", self.remove_game, fg_color="#991b1b", hover_color="#7f1d1d")
+        self.button(games, "unhide", self.unhide, fg_color="#334155")
         self.games_box = ctk.CTkScrollableFrame(games)
         self.games_box.pack(fill="both", expand=True)
         self.button(procs, "rec", self.recommend)
+        self.button(procs, "all", lambda: self.set_all(True))
+        self.button(procs, "none", lambda: self.set_all(False), fg_color="#334155")
         self.button(procs, "refresh", self.refresh_procs)
         self.proc_box = ctk.CTkScrollableFrame(procs)
         self.proc_box.pack(fill="both", expand=True)
 
         ctk.CTkSegmentedButton(opts, values=list(LANGS), command=self.set_lang,
                                variable=tk.StringVar(value=self.cfg.get("lang", "Հայերեն"))).pack(pady=10)
-        for key in ("priority", "power", "desktop", "mini", "force", "reopen"):
+        scroll = ctk.CTkScrollableFrame(opts, height=250)
+        scroll.pack(fill="both", expand=True)
+        for key in ("priority", "power", "desktop", "mini", "force", "reopen", "services", "overlay") + OVERLAY_KEYS:
             var = self.switches[key] = tk.BooleanVar(value=self.opt(key))
-            ctk.CTkSwitch(opts, text=self.t(key), variable=var,
+            ctk.CTkSwitch(scroll, text=self.t(key), variable=var,
                           command=lambda k=key, v=var: self.set_opt(k, v.get())).pack(anchor="w", padx=16, pady=8)
         self.button(opts, "short", self.shortcut)
         self.refresh_games()
@@ -203,6 +332,8 @@ class App:
     def refresh_games(self):
         self.games = sorted([*steam_games(), *epic_games(), *self.cfg["manual"]],
                             key=lambda g: g["name"].lower())
+        hidden = set(self.cfg.get("hidden", []))
+        self.games = [g for g in self.games if g["launch"] not in hidden]
         self.selected.set(-1)
         for w in self.games_box.winfo_children():
             w.destroy()
@@ -228,6 +359,11 @@ class App:
             ctk.CTkCheckBox(self.proc_box, text=f"{name}  ({mb:.0f} MB)",
                             variable=var).pack(anchor="w", pady=4)
 
+    def set_all(self, value):
+        for var in self.checks.values():
+            var.set(value)
+        self.remember()
+
     def recommend(self):
         for name, var in self.checks.items():
             if name in RECOMMENDED:
@@ -237,10 +373,31 @@ class App:
     def add_game(self):
         path = filedialog.askopenfilename(filetypes=[("EXE", "*.exe")])
         if path:
+            if path in self.cfg.get("hidden", []):
+                self.cfg["hidden"].remove(path)
             self.cfg["manual"].append({"name": Path(path).stem, "dir": str(Path(path).parent),
                                        "launch": path})
             self.save()
             self.refresh_games()
+
+    def remove_game(self):
+        index = self.selected.get()
+        if index < 0 or self.busy:
+            return
+        launch = self.games[index]["launch"]
+        manual = [g for g in self.cfg["manual"] if g["launch"] != launch]
+        if len(manual) == len(self.cfg["manual"]):  # Steam / Epic: hide only
+            self.cfg.setdefault("hidden", []).append(launch)
+        self.cfg["manual"] = manual
+        self.cfg.get("profiles", {}).pop(launch, None)
+        self.current = None
+        self.save()
+        self.refresh_games()
+
+    def unhide(self):
+        self.cfg["hidden"] = []
+        self.save()
+        self.refresh_games()
 
     def shortcut(self):
         target = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
@@ -264,7 +421,7 @@ class App:
         paths = {}
         for p in psutil.process_iter(["name", "exe"]):
             name = (p.info["name"] or "").lower()
-            if name in targets and p.info["exe"]:
+            if name in targets and name not in EXTRA and p.info["exe"]:
                 paths.setdefault(name, p.info["exe"])
         before = psutil.virtual_memory().available
         for name in targets:
@@ -277,6 +434,15 @@ class App:
         count = sum(n not in alive for n in targets)
         self.report = self.t("report").format(count, len(targets), freed)
         log(f"{game['name']}: {self.report}; not closed: {[n for n in targets if n in alive]}")
+        if self.opt("services"):
+            for svc in SERVICES:
+                if "RUNNING" in run("sc", "query", svc):
+                    run("sc", "stop", svc)
+                    time.sleep(1)
+                    if "RUNNING" not in run("sc", "query", svc):
+                        self.stopped.append(svc)
+            self.report += f" | Services: {len(self.stopped)}"
+            log(f"services stopped: {self.stopped}")
         if self.opt("power"):
             match = re.search(r"[0-9a-f-]{36}", run("powercfg", "/getactivescheme"))
             self.old_plan = match.group() if match else None
@@ -314,18 +480,32 @@ class App:
                     time.sleep(20)
                     self.no_desktop = True
                     run("taskkill", "/F", "/IM", "explorer.exe")
+                if not started and self.opt("overlay"):
+                    main = max(procs, key=lambda p: rss(p))
+                    self.root.after(5000, self.show_overlay, main.pid)
                 started, missing = True, 0
             else:
                 missing += 1
-            if (started and missing >= 6) or (not started and time.time() > deadline):
+            if (started and missing >= 3) or (not started and time.time() > deadline):
                 break
-            time.sleep(5)
+            time.sleep(1)
         self.root.after(0, self.restore)
 
+    def show_overlay(self, pid):
+        show = [k for k in OVERLAY_KEYS if self.opt(k)]
+        if self.busy and show and not self.overlay:
+            self.overlay = Overlay(self.root, pid, show)
+
     def restore(self):
+        if self.overlay:
+            self.overlay.stop()
+            self.overlay = None
         if self.no_desktop:
             subprocess.Popen("explorer.exe")
             self.no_desktop = False
+        for svc in self.stopped:
+            run("sc", "start", svc)
+        self.stopped = []
         if self.old_plan:
             run("powercfg", "/setactive", self.old_plan)
             self.old_plan = None
