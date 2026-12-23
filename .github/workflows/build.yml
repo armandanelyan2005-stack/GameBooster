@@ -7,20 +7,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install psutil customtkinter pyinstaller
-      - run: curl.exe -fL -o PresentMon.exe https://github.com/GameTechDev/PresentMon/releases/download/v2.3.1/PresentMon-2.3.1-x64.exe
-      - run: pyinstaller --onefile --noconsole --name GameBooster --icon logo.ico --add-data "logo.ico;." --add-data "PresentMon.exe;." --collect-all customtkinter game_booster.py
+      - run: dotnet build GameBooster.csproj -c Release -o out
       - uses: actions/upload-artifact@v4
         with:
           name: GameBooster
-          path: dist/GameBooster.exe
-      - name: release
+          path: out/GameBooster.exe
+      - name: test release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          V="v$(grep -m1 '^VERSION' game_booster.py | cut -d'"' -f2)"
-          gh release view "$V" || gh release create "$V" dist/GameBooster.exe --title "GameBooster $V" --generate-notes
+          V="v$(grep -o '<Version>[^<]*' GameBooster.csproj | cut -d'>' -f2)"
+          gh release view "$V" || gh release create "$V" out/GameBooster.exe --prerelease --title "GameBooster $V (test)"
