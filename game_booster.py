@@ -1,5 +1,5 @@
 """Game Booster (Windows). Setup: pip install psutil   Run: python game_booster.py"""
-import json, os, re, subprocess, sys, threading, time
+import json, os, re, subprocess, sys, tempfile, threading, time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
@@ -98,7 +98,7 @@ def run(*args):
 
 LOG = Path.home() / "game_booster.log"
 PKEYS = ("kill", "priority", "power", "desktop", "mini", "force", "reopen", "services",
-         "overlay", "fps", "frame", "cpu", "gpu", "ram")
+         "overlay", "fps", "frame", "cpu", "gpu", "ram", "calm")
 
 
 def log(text):
@@ -205,6 +205,16 @@ class Overlay:
         self.win.destroy()
 
 
+STATE = Path.home() / "game_booster_state.json"
+
+
+def kill(name, force):
+    r = subprocess.run(["taskkill", "/IM", name] + (["/F"] if force else []), capture_output=True,
+                       text=True, errors="ignore", creationflags=NO_WINDOW)
+    if r.returncode:
+        log(f"taskkill {name}: {str(r.stderr).strip()}")
+
+
 LANGS = {"Հայերեն": 0, "English": 1, "Русский": 2}
 T = {
  "games": ("Խաղեր", "Games", "Игры"),
@@ -230,6 +240,9 @@ T = {
  "cpu": ("Ցուցիչ՝ CPU", "Overlay: CPU", "Оверлей: CPU"),
  "gpu": ("Ցուցիչ՝ GPU", "Overlay: GPU", "Оверлей: GPU"),
  "ram": ("Ցուցիչ՝ RAM", "Overlay: RAM", "Оверлей: RAM"),
+ "auto": ("Ավտոմատ boost, երբ խաղը բացվում է", "Auto boost when a game starts", "Авто-буст при запуске игры"),
+ "calm": ("Իջեցնել մյուս ծրագրերի առաջնահերթությունը", "Lower priority of other programs", "Снизить приоритет других программ"),
+ "clean": ("Մաքրել ժամանակավոր ֆայլերը", "Clean temporary files", "Очистить временные файлы"),
  "reopen": ("Խաղից հետո վերաբացել ծրագրերը", "Reopen programs after the game", "Открыть программы после игры"),
  "report": ("Փակվեց {0}/{1}, ազատվեց {2} MB RAM", "Closed {0}/{1}, freed {2} MB RAM", "Закрыто {0}/{1}, освобождено {2} МБ RAM"),
  "ready": ("Պատրաստ է", "Ready", "Готово"),
@@ -250,7 +263,10 @@ class App:
         if os.path.exists(icon):
             root.after(300, lambda: root.iconbitmap(icon))
         self.selected = tk.IntVar(value=-1)
+        self.lowered = []
+        self.recover()
         self.build()
+        root.after(5000, self.autoscan)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
     def t(self, key):
@@ -293,11 +309,12 @@ class App:
                                variable=tk.StringVar(value=self.cfg.get("lang", "Հայերեն"))).pack(pady=10)
         scroll = ctk.CTkScrollableFrame(opts, height=250)
         scroll.pack(fill="both", expand=True)
-        for key in ("priority", "power", "desktop", "mini", "force", "reopen", "services", "overlay") + OVERLAY_KEYS:
+        for key in ("priority", "power", "desktop", "mini", "force", "reopen", "services", "overlay", "calm", "auto") + OVERLAY_KEYS:
             var = self.switches[key] = tk.BooleanVar(value=self.opt(key))
             ctk.CTkSwitch(scroll, text=self.t(key), variable=var,
                           command=lambda k=key, v=var: self.set_opt(k, v.get())).pack(anchor="w", padx=16, pady=8)
         self.button(opts, "short", self.shortcut)
+        self.button(opts, "clean", self.clean, fg_color="#334155")
         self.refresh_games()
         self.refresh_procs()
 
@@ -399,6 +416,50 @@ class App:
         self.save()
         self.refresh_games()
 
+    def recover(self):
+        """Undo changes left over after a crash or reboot"""
+        try:
+            state = json.loads(STATE.read_text(encoding="utf-8"))
+            if psutil.pid_exists(state["pid"]):
+                return
+            if state.get("plan"):
+                run("powercfg", "/setactive", state["plan"])
+            for svc in state.get("services", []):
+                run("sc", "start", svc)
+            STATE.unlink()
+            log("restored settings after unexpected exit")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def autoscan(self):
+        self.root.after(5000, self.autoscan)
+        if self.busy or not self.opt("auto"):
+            return
+        exes = [os.path.normcase(p.info["exe"]) for p in psutil.process_iter(["exe"]) if p.info["exe"]]
+        for n, g in enumerate(self.games):
+            prefix = os.path.normcase(os.path.abspath(g["dir"])) + os.sep
+            if any(e.startswith(prefix) for e in exes):
+                self.selected.set(n)
+                self.select()
+                self.start(launch=False)
+                return
+
+    def clean(self):
+        freed, old = 0, time.time() - 86400
+        for folder, _, files in os.walk(tempfile.gettempdir()):
+            if "_MEI" in folder:
+                continue
+            for name in files:
+                path = os.path.join(folder, name)
+                try:
+                    info = os.stat(path)
+                    if info.st_mtime < old:
+                        os.remove(path)
+                        freed += info.st_size
+                except OSError:
+                    pass
+        self.status.set(f"{self.t('done')}: {freed / 1024 ** 2:.0f} MB")
+
     def shortcut(self):
         target = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
         safe = target.replace("'", "''")
@@ -408,14 +469,14 @@ class App:
             f"$s.TargetPath='{safe}';$s.Save()")
         self.status.set(self.t("done"))
 
-    def start(self):
+    def start(self, launch=True):
         index = self.selected.get()
         if index < 0 or self.busy:
             return
         self.busy = True
         self.remember()
         game = self.games[index]
-        own = {p.name().lower() for p in game_processes(game["dir"])}
+        own = {(p.info["exe"] or "").rsplit("\\", 1)[-1].lower() for p in game_processes(game["dir"])}
         running = user_processes()
         targets = [n for n in self.cfg["kill"] if n in running and n not in own]
         paths = {}
@@ -423,9 +484,10 @@ class App:
             name = (p.info["name"] or "").lower()
             if name in targets and name not in EXTRA and p.info["exe"]:
                 paths.setdefault(name, p.info["exe"])
+        self.targets = targets
         before = psutil.virtual_memory().available
         for name in targets:
-            run("taskkill", "/IM", name, *(["/F"] if self.opt("force") else []))
+            kill(name, self.opt("force"))
         if targets:
             time.sleep(3)
         alive = user_processes()
@@ -450,8 +512,22 @@ class App:
             if "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" not in run("powercfg", "/getactivescheme"):
                 self.report += " | High performance: ✗"
                 log("High performance plan not applied")
+        if self.opt("calm"):
+            for p in psutil.process_iter(["name"]):
+                name = (p.info["name"] or "").lower()
+                if name in alive and name not in own:
+                    try:
+                        old = p.nice()
+                        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                        self.lowered.append((p, old))
+                    except psutil.Error:
+                        pass
+        STATE.write_text(json.dumps({"pid": os.getpid(), "plan": self.old_plan,
+                                     "services": self.stopped}), encoding="utf-8")
         try:
-            if "://" in game["launch"]:
+            if not launch:
+                pass
+            elif "://" in game["launch"]:
                 os.startfile(game["launch"])
             else:
                 os.startfile(game["launch"], cwd=game["dir"])
@@ -466,8 +542,15 @@ class App:
                          daemon=True).start()
 
     def watch(self, game, priority, hide_desktop):
-        started, missing, deadline = False, 0, time.time() + 180
+        started, missing, deadline, tick = False, 0, time.time() + 180, 0
         while self.busy:
+            tick += 1
+            if self.opt("force") and tick % 5 == 0:  # close again what restarted itself
+                again = [n for n in self.targets if n in user_processes()]
+                for name in again:
+                    kill(name, True)
+                if again:
+                    log(f"closed again: {again}")
             procs = game_processes(game["dir"])
             for p in procs:
                 try:
@@ -481,20 +564,21 @@ class App:
                     self.no_desktop = True
                     run("taskkill", "/F", "/IM", "explorer.exe")
                 if not started and self.opt("overlay"):
-                    main = max(procs, key=lambda p: rss(p))
-                    self.root.after(5000, self.show_overlay, main.pid)
+                    self.root.after(20000, self.show_overlay, game)
                 started, missing = True, 0
             else:
                 missing += 1
-            if (started and missing >= 3) or (not started and time.time() > deadline):
+            if (started and missing >= 8) or (not started and time.time() > deadline):
                 break
             time.sleep(1)
         self.root.after(0, self.restore)
 
-    def show_overlay(self, pid):
+    def show_overlay(self, game):
         show = [k for k in OVERLAY_KEYS if self.opt(k)]
         if self.busy and show and not self.overlay:
-            self.overlay = Overlay(self.root, pid, show)
+            procs = game_processes(game["dir"])
+            if procs:
+                self.overlay = Overlay(self.root, max(procs, key=rss).pid, show)
 
     def restore(self):
         if self.overlay:
@@ -503,6 +587,13 @@ class App:
         if self.no_desktop:
             subprocess.Popen("explorer.exe")
             self.no_desktop = False
+        for p, old in self.lowered:
+            try:
+                p.nice(old)
+            except psutil.Error:
+                pass
+        self.lowered = []
+        STATE.unlink(missing_ok=True)
         for svc in self.stopped:
             run("sc", "start", svc)
         self.stopped = []
