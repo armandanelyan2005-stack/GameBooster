@@ -1,5 +1,7 @@
 name: build
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   exe:
     runs-on: windows-latest
@@ -15,3 +17,10 @@ jobs:
         with:
           name: GameBooster
           path: dist/GameBooster.exe
+      - name: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="v$(grep -m1 '^VERSION' game_booster.py | cut -d'"' -f2)"
+          gh release view "$V" || gh release create "$V" dist/GameBooster.exe --title "GameBooster $V" --generate-notes
