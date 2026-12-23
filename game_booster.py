@@ -4,9 +4,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
 import winreg
+import webbrowser
+import urllib.request
 import psutil
 import customtkinter as ctk
 
+VERSION = "1.0"  # raise this for every update: 1.1, 1.2 ...
+REPO = "armandanelyan2005-stack/GameBooster"
 CONFIG = Path.home() / "game_booster.json"
 # Sranq erbeq chenq paki
 PROTECTED = {"explorer.exe", "python.exe", "pythonw.exe", "gamebooster.exe", "steam.exe",
@@ -243,6 +247,7 @@ T = {
  "auto": ("Ավտոմատ boost, երբ խաղը բացվում է", "Auto boost when a game starts", "Авто-буст при запуске игры"),
  "calm": ("Իջեցնել մյուս ծրագրերի առաջնահերթությունը", "Lower priority of other programs", "Снизить приоритет других программ"),
  "clean": ("Մաքրել ժամանակավոր ֆայլերը", "Clean temporary files", "Очистить временные файлы"),
+ "update": ("Կա նոր տարբերակ {0}։ Բացե՞լ ներբեռնման էջը։", "Version {0} is available. Open the download page?", "Доступна версия {0}. Открыть страницу загрузки?"),
  "reopen": ("Խաղից հետո վերաբացել ծրագրերը", "Reopen programs after the game", "Открыть программы после игры"),
  "report": ("Փակվեց {0}/{1}, ազատվեց {2} MB RAM", "Closed {0}/{1}, freed {2} MB RAM", "Закрыто {0}/{1}, освобождено {2} МБ RAM"),
  "ready": ("Պատրաստ է", "Ready", "Готово"),
@@ -257,7 +262,7 @@ class App:
         self.old_plan, self.busy, self.no_desktop, self.checks = None, False, False, {}
         self.current, self.switches, self.closed, self.report = None, {}, [], ""
         self.stopped, self.overlay = [], None
-        root.title("Game Booster")
+        root.title(f"Game Booster {VERSION}")
         root.geometry("700x640")
         icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "logo.ico")
         if os.path.exists(icon):
@@ -267,6 +272,7 @@ class App:
         self.recover()
         self.build()
         root.after(5000, self.autoscan)
+        threading.Thread(target=self.check_update, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
 
     def t(self, key):
@@ -415,6 +421,20 @@ class App:
         self.cfg["hidden"] = []
         self.save()
         self.refresh_games()
+
+    def check_update(self):
+        try:
+            url = f"https://api.github.com/repos/{REPO}/releases/latest"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                latest = json.load(r)["tag_name"].lstrip("v")
+            if tuple(map(int, latest.split("."))) > tuple(map(int, VERSION.split("."))):
+                self.root.after(0, self.offer_update, latest)
+        except (OSError, ValueError, KeyError) as e:
+            log(f"update check: {e}")
+
+    def offer_update(self, latest):
+        if messagebox.askyesno("Game Booster", self.t("update").format(latest)):
+            webbrowser.open(f"https://github.com/{REPO}/releases/latest")
 
     def recover(self):
         """Undo changes left over after a crash or reboot"""
