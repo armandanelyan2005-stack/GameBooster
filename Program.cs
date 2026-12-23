@@ -20,6 +20,12 @@ public class Game
     public override string ToString() => Name;
 }
 
+// only the part of the 1.0 settings we need (its "lang" is text, not a number)
+public class OldConfig
+{
+    public List<Game> Manual { get; set; } = new List<Game>();
+}
+
 public class Profile
 {
     public List<string> Kill { get; set; } = new List<string>();
@@ -29,7 +35,7 @@ public class Profile
     public bool Priority { get; set; }
 }
 
-public class Config
+public partial class Config
 {
     public Dictionary<string, Profile> Profiles { get; set; } = new Dictionary<string, Profile>();
     public List<string> Kill { get; set; } = new List<string>();
@@ -44,7 +50,7 @@ public class Config
     public bool Imported { get; set; }
 }
 
-public class App : Window
+public partial class App : Window
 {
     const string Repo = "armandanelyan2005-stack/GameBooster";
     static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "game_booster2.json");
@@ -75,12 +81,15 @@ public class App : Window
     public App()
     {
         try { cfg = json.Deserialize<Config>(File.ReadAllText(Data)) ?? cfg; } catch (Exception) { }
-        Title = "Game Booster 2.1";
+        Title = "Game Booster 2.2.0";
         Width = 640; Height = 620;
         Background = new SolidColorBrush(Color.FromRgb(17, 24, 39));
         ImportOld();
+        Theme();
         RestorePower();
+        RestoreServices();
         Build();
+        StartExtras();
         timer.Tick += (s, e) => Watch();
         Closing += (s, e) => { if (playing != null) Finish(); Save(); };
         Loaded += (s, e) => CheckUpdate();
@@ -100,7 +109,7 @@ public class App : Window
         if (cfg.Imported || !File.Exists(old)) return;
         try
         {
-            foreach (var g in json.Deserialize<Config>(File.ReadAllText(old)).Manual)
+            foreach (var g in json.Deserialize<OldConfig>(File.ReadAllText(old)).Manual)
                 if (!cfg.Manual.Any(x => string.Equals(x.Launch, g.Launch, StringComparison.OrdinalIgnoreCase)))
                     cfg.Manual.Add(g);
             cfg.Imported = true;
@@ -164,7 +173,7 @@ public class App : Window
         status = new TextBlock { Foreground = Brushes.White, Margin = new Thickness(6), Text = T("Պատրաստ է", "Ready", "Готово"), TextWrapping = TextWrapping.Wrap };
         DockPanel.SetDock(status, Dock.Bottom);
         root.Children.Add(status);
-        var start = Btn(root, "⚡ BOOST + START", Start);
+        var start = Btn(root, "⚡ BOOST + START", () => Start());
         DockPanel.SetDock(start, Dock.Bottom);
         start.FontSize = 20;
         var tabs = new TabControl();
@@ -183,10 +192,10 @@ public class App : Window
         Btn(p, T("Հանել նշումները", "Clear all", "Снять отметки"), () => SetAll(false));
         Btn(p, T("Թարմացնել", "Refresh", "Обновить"), LoadPrograms);
         programs = new StackPanel();
-        p.Children.Add(new ScrollViewer { Content = programs, Background = Brushes.White });
+        p.Children.Add(new ScrollViewer { Content = programs });
         tabs.Items.Add(new TabItem { Header = T("Ծրագրեր", "Programs", "Программы"), Content = p });
 
-        var o = new StackPanel { Background = Brushes.White };
+        var o = new StackPanel();
         var lang = new ComboBox { ItemsSource = new[] { "Հայերեն", "English", "Русский" }, SelectedIndex = cfg.Lang, Margin = new Thickness(8) };
         lang.SelectionChanged += (s, e) => { if (playing == null) { cfg.Lang = lang.SelectedIndex; Save(); Build(); } };
         o.Children.Add(lang);
@@ -197,7 +206,8 @@ public class App : Window
         Option("High performance", () => cfg.Power, v => cfg.Power = v);
         Option(T("Խաղի բարձր առաջնահերթություն", "High game priority", "Высокий приоритет игры"), () => cfg.Priority, v => cfg.Priority = v);
         Btn(o, T("Դյուրանցում Desktop-ում", "Create desktop shortcut", "Ярлык на рабочем столе"), Shortcut);
-        tabs.Items.Add(new TabItem { Header = T("Կարգավորումներ", "Settings", "Настройки"), Content = o });
+        ExtraOptions(o);
+        tabs.Items.Add(new TabItem { Header = T("Կարգավորումներ", "Settings", "Настройки"), Content = new ScrollViewer { Content = o } });
 
         Content = root;
         LoadGames();
@@ -225,6 +235,7 @@ public class App : Window
             {
                 var apps = Path.Combine(lib, "steamapps");
                 if (!Directory.Exists(apps)) continue;
+                Log($"{apps}: {Directory.GetFiles(apps, "appmanifest_*.acf").Length} manifest files");
                 foreach (var f in Directory.GetFiles(apps, "appmanifest_*.acf"))
                 {
                     var t = Read(f);
@@ -323,7 +334,7 @@ public class App : Window
         Save();
     }
 
-    void Start()
+    void Start(bool launch = true)
     {
         if (playing != null || !(games.SelectedItem is Game game)) return;
         var own = InFolder(game.Dir).Select(p => p.ProcessName.ToLower()).ToList();
@@ -345,11 +356,12 @@ public class App : Window
                 Save();
                 Powercfg("/setactive SCHEME_MIN");
             }
-            Process.Start(new ProcessStartInfo(game.Launch) { UseShellExecute = true, WorkingDirectory = game.Launch.Contains("://") ? "" : game.Dir });
+            if (launch) Process.Start(new ProcessStartInfo(game.Launch) { UseShellExecute = true, WorkingDirectory = game.Launch.Contains("://") ? "" : game.Dir });
         }
         catch (Exception e) { Log("start: " + e.Message); Finish(); MessageBox.Show(e.Message); return; }
         status.Text = T("Փակվեց", "Closed", "Закрыто") + $" {closed.Count}/{targets.Count}";
         timer.Start();
+        BeginExtras(own);
     }
 
     void Watch()
@@ -360,6 +372,7 @@ public class App : Window
             foreach (var p in procs)
                 try { p.PriorityClass = ProcessPriorityClass.High; } catch (Exception) { }
         ticks++;
+        TickExtras(procs);
         if (procs.Count > 0) { started = true; missing = 0; }
         else missing++;
         if ((started && missing >= 5) || (!started && ticks >= 90)) Finish();
@@ -371,6 +384,7 @@ public class App : Window
         Log("game finished");
         playing = null;
         RestorePower();
+        EndExtras();
         if (cfg.Reopen)
             foreach (var path in closed)
                 try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(path) }); } catch (Exception) { }
@@ -386,7 +400,7 @@ public class App : Window
             {
                 web.Headers.Add("User-Agent", "GameBooster");
                 var tag = Field(await web.DownloadStringTaskAsync($"https://api.github.com/repos/{Repo}/releases/latest"), "tag_name").TrimStart('v');
-                if (new Version(tag) > new Version("2.1.2") &&
+                if (new Version(tag) > new Version("2.2.0") &&
                     MessageBox.Show(T("Կա նոր տարբերակ։ Բացե՞լ", "New version. Open?", "Новая версия. Открыть?"), Title, MessageBoxButton.YesNo) == MessageBoxResult.Yes)
                     Process.Start($"https://github.com/{Repo}/releases/latest");
             }
