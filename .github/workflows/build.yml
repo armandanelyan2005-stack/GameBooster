@@ -7,6 +7,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - run: curl.exe -fL -o PresentMon.exe https://github.com/GameTechDev/PresentMon/releases/download/v2.3.1/PresentMon-2.3.1-x64.exe
       - run: dotnet build GameBooster.csproj -c Release -o out
       - uses: actions/upload-artifact@v4
         with:
