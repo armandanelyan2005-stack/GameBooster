@@ -20,8 +20,18 @@ public class Game
     public override string ToString() => Name;
 }
 
+public class Profile
+{
+    public List<string> Kill { get; set; } = new List<string>();
+    public bool Force { get; set; }
+    public bool Reopen { get; set; }
+    public bool Power { get; set; }
+    public bool Priority { get; set; }
+}
+
 public class Config
 {
+    public Dictionary<string, Profile> Profiles { get; set; } = new Dictionary<string, Profile>();
     public List<string> Kill { get; set; } = new List<string>();
     public List<string> Hidden { get; set; } = new List<string>();
     public List<Game> Manual { get; set; } = new List<Game>();
@@ -31,6 +41,7 @@ public class Config
     public bool Priority { get; set; } = true;
     public int Lang { get; set; }
     public string OldPlan { get; set; }
+    public bool Imported { get; set; }
 }
 
 public class App : Window
@@ -49,6 +60,9 @@ public class App : Window
     StackPanel programs;
     TextBlock status;
     Game playing;
+    string current;
+    readonly List<(CheckBox box, Func<bool> value)> options = new List<(CheckBox, Func<bool>)>();
+    static readonly string LogFile = Path.ChangeExtension(Data, ".log");
     List<string> targets = new List<string>(), closed = new List<string>();
     bool started;
     int missing, ticks;
@@ -61,9 +75,10 @@ public class App : Window
     public App()
     {
         try { cfg = json.Deserialize<Config>(File.ReadAllText(Data)) ?? cfg; } catch (Exception) { }
-        Title = "Game Booster 2.0";
+        Title = "Game Booster 2.1";
         Width = 640; Height = 620;
         Background = new SolidColorBrush(Color.FromRgb(17, 24, 39));
+        ImportOld();
         RestorePower();
         Build();
         timer.Tick += (s, e) => Watch();
@@ -71,7 +86,60 @@ public class App : Window
         Loaded += (s, e) => CheckUpdate();
     }
 
-    void Save() => File.WriteAllText(Data, json.Serialize(cfg));
+    void Save()
+    {
+        if (current != null)
+            cfg.Profiles[current] = new Profile { Kill = cfg.Kill.ToList(), Force = cfg.Force, Reopen = cfg.Reopen, Power = cfg.Power, Priority = cfg.Priority };
+        File.WriteAllText(Data, json.Serialize(cfg));
+    }
+
+    // games added by hand in the 1.0 (Python) version
+    void ImportOld()
+    {
+        var old = Path.Combine(Path.GetDirectoryName(Data), "game_booster.json");
+        if (cfg.Imported || !File.Exists(old)) return;
+        try
+        {
+            foreach (var g in json.Deserialize<Config>(File.ReadAllText(old)).Manual)
+                if (!cfg.Manual.Any(x => string.Equals(x.Launch, g.Launch, StringComparison.OrdinalIgnoreCase)))
+                    cfg.Manual.Add(g);
+            cfg.Imported = true;
+            Save();
+        }
+        catch (Exception e) { Log("import: " + e.Message); }
+    }
+
+    static void Log(string text)
+    {
+        try { File.AppendAllText(LogFile, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {text}{Environment.NewLine}"); } catch (Exception) { }
+    }
+
+    void SelectGame()
+    {
+        if (!(games.SelectedItem is Game g)) return;
+        current = g.Launch;
+        if (cfg.Profiles.TryGetValue(current, out var p))
+        {
+            cfg.Kill = p.Kill.ToList(); cfg.Force = p.Force; cfg.Reopen = p.Reopen; cfg.Power = p.Power; cfg.Priority = p.Priority;
+            foreach (var o in options) o.box.IsChecked = o.value();
+            foreach (CheckBox c in programs.Children) c.IsChecked = cfg.Kill.Contains((string)c.Tag);
+        }
+        Save();
+    }
+
+    void Shortcut()
+    {
+        try
+        {
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            dynamic link = shell.CreateShortcut(Path.Combine(desktop, "Game Booster.lnk"));
+            link.TargetPath = Process.GetCurrentProcess().MainModule.FileName;
+            link.Save();
+            status.Text = T("Դյուրանցումը ստեղծված է", "Shortcut created", "Ярлык создан");
+        }
+        catch (Exception e) { Log("shortcut: " + e.Message); MessageBox.Show(e.Message); }
+    }
 
     Button Btn(Panel panel, string text, Action action)
     {
@@ -82,11 +150,12 @@ public class App : Window
         return b;
     }
 
-    void Check(Panel panel, string text, bool value, Action<bool> set)
+    CheckBox Check(Panel panel, string text, bool value, Action<bool> set)
     {
         var c = new CheckBox { Content = text, IsChecked = value, Margin = new Thickness(8) };
         c.Click += (s, e) => { set(c.IsChecked == true); Save(); };
         panel.Children.Add(c);
+        return c;
     }
 
     void Build()
@@ -105,6 +174,7 @@ public class App : Window
         Btn(g, T("+ Ավելացնել խաղ (.exe)", "+ Add game (.exe)", "+ Добавить игру (.exe)"), AddGame);
         Btn(g, T("Հանել ցուցակից", "Remove from list", "Убрать из списка"), RemoveGame);
         games = new ListBox();
+        games.SelectionChanged += (s, e) => SelectGame();
         g.Children.Add(games);
         tabs.Items.Add(new TabItem { Header = T("Խաղեր", "Games", "Игры"), Content = g });
 
@@ -120,10 +190,13 @@ public class App : Window
         var lang = new ComboBox { ItemsSource = new[] { "Հայերեն", "English", "Русский" }, SelectedIndex = cfg.Lang, Margin = new Thickness(8) };
         lang.SelectionChanged += (s, e) => { if (playing == null) { cfg.Lang = lang.SelectedIndex; Save(); Build(); } };
         o.Children.Add(lang);
-        Check(o, T("Ստիպողաբար փակել (չպահվածը կկորի)", "Force close (unsaved data is lost)", "Закрывать принудительно"), cfg.Force, v => cfg.Force = v);
-        Check(o, T("Խաղից հետո վերաբացել", "Reopen after the game", "Открыть после игры"), cfg.Reopen, v => cfg.Reopen = v);
-        Check(o, "High performance", cfg.Power, v => cfg.Power = v);
-        Check(o, T("Խաղի բարձր առաջնահերթություն", "High game priority", "Высокий приоритет игры"), cfg.Priority, v => cfg.Priority = v);
+        options.Clear();
+        void Option(string text, Func<bool> value, Action<bool> set) => options.Add((Check(o, text, value(), set), value));
+        Option(T("Ստիպողաբար փակել (չպահվածը կկորի)", "Force close (unsaved data is lost)", "Закрывать принудительно"), () => cfg.Force, v => cfg.Force = v);
+        Option(T("Խաղից հետո վերաբացել", "Reopen after the game", "Открыть после игры"), () => cfg.Reopen, v => cfg.Reopen = v);
+        Option("High performance", () => cfg.Power, v => cfg.Power = v);
+        Option(T("Խաղի բարձր առաջնահերթություն", "High game priority", "Высокий приоритет игры"), () => cfg.Priority, v => cfg.Priority = v);
+        Btn(o, T("Դյուրանցում Desktop-ում", "Create desktop shortcut", "Ярлык на рабочем столе"), Shortcut);
         tabs.Items.Add(new TabItem { Header = T("Կարգավորումներ", "Settings", "Настройки"), Content = o });
 
         Content = root;
@@ -138,10 +211,19 @@ public class App : Window
     {
         var list = new List<Game>(cfg.Manual);
         var steam = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string;
+        if (steam == null)
+            steam = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath", null) as string;
+        var libraries = new List<string>();
         if (steam != null)
-            foreach (Match lib in Regex.Matches(Read(Path.Combine(steam, @"steamapps\libraryfolders.vdf")), "\"path\"\\s+\"([^\"]+)\""))
+        {
+            libraries.Add(steam.Replace('/', '\\'));
+            foreach (Match m in Regex.Matches(Read(Path.Combine(steam, @"steamapps\libraryfolders.vdf")), "\"path\"\\s+\"([^\"]+)\""))
+                libraries.Add(m.Groups[1].Value.Replace("\\\\", "\\"));
+        }
+        Log($"Steam: {steam ?? "not found"}; libraries: {string.Join(" | ", libraries)}");
+            foreach (var lib in libraries.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                var apps = Path.Combine(lib.Groups[1].Value.Replace("\\\\", "\\"), "steamapps");
+                var apps = Path.Combine(lib, "steamapps");
                 if (!Directory.Exists(apps)) continue;
                 foreach (var f in Directory.GetFiles(apps, "appmanifest_*.acf"))
                 {
@@ -159,7 +241,10 @@ public class App : Window
                 if (Field(t, "InstallLocation") == "") continue;
                 list.Add(new Game { Name = Field(t, "DisplayName"), Dir = Field(t, "InstallLocation"), Launch = "com.epicgames.launcher://apps/" + Field(t, "AppName") + "?action=launch&silent=true" });
             }
-        games.ItemsSource = list.Where(x => !cfg.Hidden.Contains(x.Launch)).OrderBy(x => x.Name).ToList();
+        Log($"games found: {list.Count - cfg.Manual.Count}, manual: {cfg.Manual.Count}, hidden: {cfg.Hidden.Count}");
+        var shown = list.Where(x => !cfg.Hidden.Contains(x.Launch)).OrderBy(x => x.Name).ToList();
+        games.ItemsSource = shown;
+        games.SelectedItem = shown.FirstOrDefault(x => x.Launch == current);
     }
 
     void AddGame()
@@ -175,6 +260,8 @@ public class App : Window
     {
         if (!(games.SelectedItem is Game g)) return;
         if (cfg.Manual.RemoveAll(x => x.Launch == g.Launch) == 0) cfg.Hidden.Add(g.Launch);
+        cfg.Profiles.Remove(g.Launch);
+        current = null;
         Save(); LoadGames();
     }
 
@@ -202,8 +289,9 @@ public class App : Window
         foreach (var group in UserProcesses().GroupBy(p => p.ProcessName.ToLower()).OrderByDescending(x => x.Sum(p => p.WorkingSet64)))
         {
             var name = group.Key;
-            Check(programs, $"{name}  ({group.Sum(p => p.WorkingSet64) / 1048576} MB)", cfg.Kill.Contains(name),
+            var box = Check(programs, $"{name}  ({group.Sum(p => p.WorkingSet64) / 1048576} MB)", cfg.Kill.Contains(name),
                 v => { cfg.Kill.Remove(name); if (v) cfg.Kill.Add(name); });
+            box.Tag = name;
         }
     }
 
@@ -246,6 +334,7 @@ public class App : Window
         System.Threading.Thread.Sleep(2000);
         var alive = UserProcesses().Select(p => p.ProcessName.ToLower()).ToList();
         closed = targets.Where(n => !alive.Contains(n)).Select(n => paths[n]).ToList();
+        Log($"{game.Name}: closed {closed.Count}/{targets.Count}; still running: {string.Join(", ", targets.Where(alive.Contains))}");
         playing = game;
         started = false; missing = ticks = 0;
         try
@@ -258,7 +347,7 @@ public class App : Window
             }
             Process.Start(new ProcessStartInfo(game.Launch) { UseShellExecute = true, WorkingDirectory = game.Launch.Contains("://") ? "" : game.Dir });
         }
-        catch (Exception e) { Finish(); MessageBox.Show(e.Message); return; }
+        catch (Exception e) { Log("start: " + e.Message); Finish(); MessageBox.Show(e.Message); return; }
         status.Text = T("Փակվեց", "Closed", "Закрыто") + $" {closed.Count}/{targets.Count}";
         timer.Start();
     }
@@ -279,6 +368,7 @@ public class App : Window
     void Finish()
     {
         timer.Stop();
+        Log("game finished");
         playing = null;
         RestorePower();
         if (cfg.Reopen)
@@ -296,7 +386,7 @@ public class App : Window
             {
                 web.Headers.Add("User-Agent", "GameBooster");
                 var tag = Field(await web.DownloadStringTaskAsync($"https://api.github.com/repos/{Repo}/releases/latest"), "tag_name").TrimStart('v');
-                if (new Version(tag) > new Version("2.0.0") &&
+                if (new Version(tag) > new Version("2.1.2") &&
                     MessageBox.Show(T("Կա նոր տարբերակ։ Բացե՞լ", "New version. Open?", "Новая версия. Открыть?"), Title, MessageBoxButton.YesNo) == MessageBoxResult.Yes)
                     Process.Start($"https://github.com/{Repo}/releases/latest");
             }
